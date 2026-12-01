@@ -9,3 +9,12 @@ export enum UserStatus {
   ACTIVE = 'ACTIVE',
   SUSPENDED = 'SUSPENDED',
 }
+export enum ApplicationSettingsEnum {
+  PortalUrl = 'PortalUrl',
+  ForgotPasswordExpiryTime = 'ForgotPasswordExpiryTime',
+  OtpLength = 'OtpLength',
+  OtpScreenSessionExpire = 'OtpScreenSessionExpire',
+  SupportEmail = "SupportEmail",
+  SupportPhone = "SupportPhone",
+  CompanyName = "CompanyName",
+}

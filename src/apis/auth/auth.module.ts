@@ -7,6 +7,7 @@ import { UtilsModule } from 'src/common/util/util.module';
 import { JwtModule } from '@nestjs/jwt'; // Do NOT import JwtService here
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { PassportModule } from '@nestjs/passport';
+import { UsersModule } from '../users/users.module';
 
 @Module({
   imports: [
@@ -25,6 +26,7 @@ import { PassportModule } from '@nestjs/passport';
     }),
     UtilsModule,
     ConfigModule,
+    UsersModule,
   ],
   controllers: [AuthController],
   providers: [AuthService],

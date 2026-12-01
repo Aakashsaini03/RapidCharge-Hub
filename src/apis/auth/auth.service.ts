@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ForbiddenException,
   HttpStatus,
+  Inject,
   Injectable,
   Logger,
   UnauthorizedException,
@@ -10,17 +11,27 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { authenticator } from 'otplib';
 import * as QRCode from 'qrcode';
+import Redis from 'ioredis';
 
 import { User } from '../users/entities/users.entity';
 import { LoginDto } from './dto/login.auth.dto';
+import { ForgotPasswordDto } from './dto/forgetPassword.dto';
 import { UtilsService } from 'src/common/util/util.service';
-import { UserStatus } from 'src/core/constant/app.constant';
+import { UsersService } from '../users/users.service';
+import {
+  ApplicationSettingsEnum,
+  UserStatus,
+} from 'src/core/constant/app.constant';
 import {
   ACCOUNT_LOCKED_MESSAGE,
+  ERROR_FORGOT_PASS_TOKEN_ALREADY_USED,
   INCORRECT_EMAIL_OR_PASSWORD,
+  INVALID_TOKEN,
   INVALID_USER,
+  SUCCESS,
 } from 'src/core/constant/response.constant';
 
 @Injectable()
@@ -33,9 +44,18 @@ export class AuthService {
     private readonly utilsService: UtilsService,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    @Inject(CACHE_MANAGER) private cacheManager: Redis,
+    private readonly userService: UsersService,
   ) {
     // Allows +/- 1 time-step (~90-second total validity window)
-    // authenticator.options = { window: 1 };
+    authenticator.options = { window: 1 };
+  }
+
+  private getAuthSecret(): string {
+    return (
+      this.configService.get<string>('AUTH_TOKEN_SECRET') ||
+      'ekyn17rr3100939yqnic93dy3ibbxpd23w0wm0cmoxlsy39d26xusd68r0j0ku9r43fngtt1wmtuj'
+    );
   }
 
   // -------------------------------------------------------------
@@ -55,6 +75,10 @@ export class AuthService {
 
     if (user.status === UserStatus.SUSPENDED) {
       throw new ForbiddenException('Your account is suspended. Contact support.');
+    }
+
+    if (user.isBlacklisted) {
+      throw new ForbiddenException('Your account is blacklisted.');
     }
 
     const passwordCorrect: boolean = await this.utilsService.matchPassword(
@@ -77,37 +101,39 @@ export class AuthService {
           status: fail.locked ? HttpStatus.FORBIDDEN : HttpStatus.UNAUTHORIZED,
         },
       };
-    } else {
-      await this.utilsService.resetAttempts(email, 'login');
     }
 
-    if (user.isMfaEnabled) {
-      const mfaSecret = this.configService.get<string>('MFA_SECRET');
-      const mfaSessionToken = this.jwtService.sign(
-        {
-          sub: user.id,
-          guid: user.GUID,
-          email: user.email,
-          mfaPending: true,
-        },
-        {
-          secret: mfaSecret,
-          expiresIn: '5m',
-        },
-      );
+    await this.utilsService.resetAttempts(email, 'login');
 
-      return {
-        statusCode: HttpStatus.OK,
-        message: 'MFA code required.',
-        data: {
-          mfaRequired: true,
-          mfaSessionToken,
-        },
-      };
-    }
+    // Sign MFA session token using AUTH_TOKEN_SECRET (consistent across all MFA endpoints)
+    const authSecret = this.getAuthSecret();
+    const mfaSessionToken = this.jwtService.sign(
+      {
+        sub: user.id,
+        guid: user.GUID,
+        email: user.email,
+        mfaPending: true,
+      },
+      {
+        secret: authSecret,
+        expiresIn: '10m',
+      },
+    );
 
-    // Direct Login (MFA not active)
-    return this.buildAuthResponse(user);
+    // Always enter 2FA flow:
+    // - If user.isMfaEnabled is false -> mfaSetupRequired: true (shows QR code)
+    // - If user.isMfaEnabled is true  -> mfaSetupRequired: false (prompts 6-digit code)
+    return {
+      statusCode: HttpStatus.OK,
+      message: user.isMfaEnabled
+        ? 'MFA code required.'
+        : 'MFA setup required. Scan the QR code to continue.',
+      data: {
+        mfaRequired: true,
+        mfaSetupRequired: !user.isMfaEnabled,
+        mfaSessionToken,
+      },
+    };
   }
 
   // -------------------------------------------------------------
@@ -127,7 +153,6 @@ export class AuthService {
     const otpAuthUrl = authenticator.keyuri(user.email, 'RapidCharge Hub', secret);
     const qrCodeDataUrl = await QRCode.toDataURL(otpAuthUrl);
 
-    // Update using integer primary key user.id directly
     await this.userRepository.update(user.id, {
       mfaSecret: secret,
       isMfaEnabled: false,
@@ -164,7 +189,6 @@ export class AuthService {
       throw new BadRequestException('MFA enrollment has not been started.');
     }
 
-    // Window: 1 allows 30 seconds clock drift
     const isValid = authenticator.verify({
       token: code?.trim(),
       secret: user.mfaSecret,
@@ -175,50 +199,35 @@ export class AuthService {
     }
 
     await this.userRepository.update(user.id, { isMfaEnabled: true });
+    user.isMfaEnabled = true;
 
-    return {
-      statusCode: HttpStatus.OK,
-      message: 'MFA enabled successfully.',
-    };
+    // Return full accessToken & user payload immediately after activating 2FA
+    return this.buildAuthResponse(user);
   }
 
-  
   // -------------------------------------------------------------
   // 4. VERIFY MFA LOGIN (Step 2 of 2FA Login Flow)
   // -------------------------------------------------------------
   async loginWithMfa(mfaSessionToken: string, code: string) {
-    // Debug log to see what the server is receiving
-    this.logger.debug(`Received mfaSessionToken type: ${typeof mfaSessionToken}`);
-    this.logger.debug(`Received mfaSessionToken value: "${mfaSessionToken}"`);
-
-    // 1. Sanitize incoming token string
     if (!mfaSessionToken || typeof mfaSessionToken !== 'string') {
       throw new UnauthorizedException('MFA session token is missing or malformed.');
     }
 
-    // Strip "Bearer ", surrounding quotes, and whitespace/newlines
     const cleanedToken = mfaSessionToken
       .trim()
       .replace(/^Bearer\s+/i, '')
       .replace(/^["']|["']$/g, '')
       .trim();
 
-    // Verify standard three-part JWT format: header.payload.signature
-    const parts = cleanedToken.split('.');
-    if (parts.length !== 3) {
-      this.logger.error(
-        `Invalid JWT format received. Expected 3 segments separated by dots, got ${parts.length}. Value: "${cleanedToken.slice(0, 30)}..."`,
-      );
+    if (cleanedToken.split('.').length !== 3) {
       throw new UnauthorizedException('MFA session token is not a valid JWT format.');
     }
 
-    // 2. Secret matching login()
-    const mfaSecret =
-      this.configService.get<string>('MFA_SECRET');
+    const authSecret = this.getAuthSecret();
 
     let payload: any;
     try {
-      payload = this.jwtService.verify(cleanedToken, { secret: mfaSecret });
+      payload = this.jwtService.verify(cleanedToken, { secret: authSecret });
     } catch (err: any) {
       this.logger.error(`JWT Verification Failed: ${err?.name} - ${err?.message}`);
       throw new UnauthorizedException('MFA session expired or invalid. Please log in again.');
@@ -228,7 +237,6 @@ export class AuthService {
       throw new UnauthorizedException('Invalid MFA token.');
     }
 
-    // Retrieve user and their stored secret
     const user = await this.userRepository
       .createQueryBuilder('user')
       .addSelect('user.mfaSecret')
@@ -247,7 +255,6 @@ export class AuthService {
       throw new ForbiddenException('Your account is blacklisted.');
     }
 
-    // Verify TOTP code with window allowance
     const isValid = authenticator.verify({
       token: code?.trim(),
       secret: user.mfaSecret,
@@ -257,9 +264,9 @@ export class AuthService {
       throw new UnauthorizedException('Invalid 6-digit MFA code.');
     }
 
-    // Success -> Issue full access tokens
     return this.buildAuthResponse(user);
   }
+
   // -------------------------------------------------------------
   // 5. HELPER: Build Final Auth Response & Access Tokens
   // -------------------------------------------------------------
@@ -271,17 +278,21 @@ export class AuthService {
       role: user.role,
     };
 
-    const authSecret =
-      this.configService.get<string>('AUTH_TOKEN_SECRET') ||
-      'ekyn17rr3100939yqnic93dy3ibbxpd23w0wm0cmoxlsy39d26xusd68r0j0ku9r43fngtt1wmtuj';
+    const authSecret = this.getAuthSecret();
+    const refreshSecret =
+      this.configService.get<string>('REFRESH_TOKEN_KEY') || authSecret;
 
     const accessToken = this.jwtService.sign(payload, {
       secret: authSecret,
       expiresIn: '1d',
     });
 
-    user.updatedAt = new Date();
-    await this.userRepository.save(user);
+    const refreshToken = this.jwtService.sign(payload, {
+      secret: refreshSecret,
+      expiresIn: '7d',
+    });
+
+    await this.userRepository.update(user.id, { updatedAt: new Date() });
 
     return {
       statusCode: HttpStatus.OK,
@@ -289,6 +300,7 @@ export class AuthService {
       data: {
         mfaRequired: false,
         accessToken,
+        refreshToken,
         user: {
           id: user.id,
           guid: user.GUID,
@@ -298,5 +310,112 @@ export class AuthService {
         },
       },
     };
+  }
+
+  // -------------------------------------------------------------
+  // 6. FORGOT PASSWORD & TOKEN VERIFICATION
+  // -------------------------------------------------------------
+  async ForgotPassword(UserData: ForgotPasswordDto) {
+    try {
+      const { email } = UserData;
+      const user = await this.userRepository.findOne({ where: { email } });
+
+      if (!user || user.isBlacklisted || user.status === UserStatus.SUSPENDED) {
+        return {
+          statusCode: HttpStatus.OK,
+          message: 'SUCCESS',
+          data: null,
+          status: HttpStatus.OK,
+        };
+      }
+
+      const jwtClaims = {
+        id: user.GUID,
+        email: user.email,
+      };
+
+      const tokenResult = await this.utilsService.createForgotPasswordToken(jwtClaims);
+      if (!tokenResult) {
+        return {
+          statusCode: HttpStatus.OK,
+          message: SUCCESS,
+          data: null,
+          status: HttpStatus.OK,
+        };
+      }
+
+      const { encryptedToken } = tokenResult;
+
+      const settings = await this.utilsService.getApplicationSettingValue([
+        ApplicationSettingsEnum.PortalUrl,
+      ]);
+      const baseURl =
+        settings[ApplicationSettingsEnum.PortalUrl] ||
+        this.configService.get<string>('PORTAL_URL') ||
+        'http://localhost:3000';
+
+      const verificationPath = this.utilsService.createResetPasswordLink(
+        baseURl,
+        encryptedToken,
+      );
+      await this.utilsService.sendForgotPasswordMail(email, verificationPath);
+
+      return {
+        statusCode: HttpStatus.OK,
+        message: 'MAIL_SENT_SUCCESSFULLY',
+        data: encryptedToken,
+        status: HttpStatus.OK,
+      };
+    } catch (error: any) {
+      this.logger.error(`Error in ForgotPassword: ${error.message}`);
+      throw new BadRequestException('An error occurred while processing your request.');
+    }
+  }
+
+  async verifyForgotPasswordToken(bearerToken: string) {
+    try {
+      const token = await this.utilsService.extractTokenFromHeader(bearerToken);
+      const tokenClaims = await this.utilsService.tokenClaimsExtractForgotPassword(
+        token ?? '',
+      );
+      if (!tokenClaims || !tokenClaims.email) {
+        return {
+          status: HttpStatus.UNAUTHORIZED,
+          message: INVALID_TOKEN,
+          data: null,
+          statusCode: HttpStatus.UNAUTHORIZED,
+        };
+      }
+
+      const User = await this.userService.checkUserExistence(tokenClaims.email);
+      if (!User) {
+        return {
+          status: HttpStatus.UNAUTHORIZED,
+          message: INCORRECT_EMAIL_OR_PASSWORD,
+          data: null,
+          statusCode: HttpStatus.UNAUTHORIZED,
+        };
+      }
+
+      const storedToken = await this.cacheManager.get(`users:${User.GUID}:forgotToken`);
+      if (storedToken !== token) {
+        return {
+          status: HttpStatus.BAD_REQUEST,
+          statusCode: HttpStatus.BAD_REQUEST,
+          message: ERROR_FORGOT_PASS_TOKEN_ALREADY_USED,
+          data: null,
+        };
+      }
+
+      return {
+        statusCode: HttpStatus.OK,
+        message: 'TOKEN_VALID',
+        data: tokenClaims,
+        status: HttpStatus.OK,
+      };
+    } catch (error: any) {
+      this.logger.error(`Error in verifyForgotPasswordToken: ${error.message}`);
+      throw new BadRequestException('An error occurred while processing your request.');
+    }
   }
 }

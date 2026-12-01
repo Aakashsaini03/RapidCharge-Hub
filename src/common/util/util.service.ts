@@ -1,24 +1,47 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Cache } from 'cache-manager';
 import { AttemptFailureResult } from './util.interface';
-
+import { JwtService } from '@nestjs/jwt';
+import { randomUUID } from 'crypto';
+import { resolve } from 'path';
+import { readFileSync } from 'fs';
+import * as nodemailer from 'nodemailer';
+import { ApplicationSettingsEnum } from 'src/core/constant/app.constant';
+import { User } from 'src/apis/users/entities/users.entity';
+import { Repository } from 'typeorm';
+import { InjectRepository } from '@nestjs/typeorm';
+import * as crypto from 'crypto';
 @Injectable()
 export class UtilsService {
   private readonly MAX_ATTEMPT: number;
   private readonly LOCKOUT_DURATION: number;
-
+  encryptionService: any;
+private readonly logger =  new Logger(UtilsService.name);
+private transporter: nodemailer.Transporter;
   constructor(
     @Inject(CACHE_MANAGER)
     private readonly cacheManager: Cache,
-    private readonly configService: ConfigService
+    private readonly configService: ConfigService,
+    @InjectRepository(User)
+    private readonly userRepository: Repository<User>,
 
   ) {
     // If using ConfigService:
     this.MAX_ATTEMPT = Number(this.configService.get('MAX_ATTEMPTS'));
     this.LOCKOUT_DURATION = Number(this.configService.get('LOCKOUT_DURATION_IN_MIN'));
+
+    this.transporter = nodemailer.createTransport({
+      host: this.configService.get<string>('SMTP_HOST'),
+      port: Number(this.configService.get<number>('SMTP_PORT')) || 587,
+      secure: this.configService.get<string>('SMTP_SECURE') === 'true',
+      auth: {
+        user: this.configService.get<string>('SMTP_USER'),
+        pass: this.configService.get<string>('SMTP_PASS'),
+      },
+    });
 
     // OR if reading directly from process.env:
     // this.MAX_ATTEMPT = Number(process.env.MAX_ATTEMPT ?? 5);
@@ -51,4 +74,175 @@ export class UtilsService {
    private getAttemptsKey(identifier: string, purpose: string): string {
     return `lockout:attempts:${purpose}:${identifier}`;
   }
+  async createForgotPasswordToken(payload: any): Promise<{ encryptedToken: string; jwtToken: string } | null> {
+   try{
+    const jwtServiceClient = new JwtService({ secret: this.configService.get<string>('AUTH_TEMP_TOKEN_SECRET'),});
+    const expiry = this.configService.get<string>('AUTH_TEMP_TOKEN_EXPIRY');
+    const jwtToken =  await jwtServiceClient.signAsync(payload,{
+     expiresIn: expiry as any,
+      
+    });
+    // console.log('JWT token created successfully:', jwtToken); // Debug log
+    const publicKeyPath = this.configService.get<string>('RSA_PUBLIC_KEY_PATH');
+      const encryptionEnabled = this.configService.get<boolean>('AES_ENCRYPTION_ENABLE');
+
+      if (!publicKeyPath) {
+        throw new Error('ERROR_RSA_PUBLIC_KEY_NOT_CONFIGURED');
+      }
+      const publicKey = readFileSync(resolve(publicKeyPath), 'utf8');
+      const dataToEncrypt = {
+        token: jwtToken,
+        expiretime: Date.now() + Number(expiry) * 60 * 1000,
+        publicKey: publicKey,
+        encryptionEnabled: encryptionEnabled,
+      };
+      const encryptionKey = this.configService.get<string>('AES_ENCRYPTION_KEY'); // or your env variable name
+
+// Pass guaranteed string (or guard if missing)
+if (!encryptionKey) {
+  throw new Error('Encryption key is not configured');
+}
+
+const encryptedToken = await this.encryptData(dataToEncrypt, encryptionKey);
+    console.log('Encrypted token created successfully:', encryptedToken); 
+    // console.log('JWT token created successfully:', jwtToken); // Debug log
+    return { encryptedToken, jwtToken };
+
+    
+
+
+  
+   }
+   catch(error){
+    console.error('Error creating forgot password token:', error);
+    return null;
+   }
+}
+async encryptData(data: object | string, key: string): Promise<string> {
+  try {
+    const plainText = typeof data === 'string' ? data : JSON.stringify(data);
+    // Derive a guaranteed 32-byte key for AES-256
+    const derivedKey = crypto.createHash('sha256').update(key).digest();
+    const iv = crypto.randomBytes(12);
+
+    const cipher = crypto.createCipheriv('aes-256-gcm', derivedKey, iv);
+    let encrypted = cipher.update(plainText, 'utf8', 'hex');
+    encrypted += cipher.final('hex');
+    const authTag = cipher.getAuthTag().toString('hex');
+
+    const token = Buffer.from(
+      `${iv.toString('hex')}:${authTag}:${encrypted}`,
+    ).toString('base64');
+
+    return encodeURIComponent(token);
+  } catch (error) {
+    this.logger.error(
+      `[UtilsService] Error in encryptData: ${error instanceof Error ? error.message : error}`,
+      'encryptData',
+    );
+    throw error;
+  }
+}
+  async getApplicationSettingValue(
+    keys: Array<ApplicationSettingsEnum | string>,
+  ): Promise<Record<string, string>> {
+    const settings: Record<string, string> = {};
+
+    for (const key of keys) {
+      settings[key] = this.configService.get<string>(key) ?? '';
+    }
+
+    return settings;
+  }
+
+  createResetPasswordLink(basePath: string, encodedStr: string): string {
+    return `${basePath}/createPass?token=${encodedStr}`;
+  }
+  generateMessageIdForNotification(): string {
+    return randomUUID();
+  }
+async sendForgotPasswordMail(
+    email: string,
+    verificationPath: string,
+  ): Promise<void> {
+    const user = await this.userRepository.findOne({ where: { email } });
+    const supportEmail =
+      this.configService.get<string>('SMTP_FROM') ||
+      this.configService.get<string>('SUPPORT_EMAIL') ||
+      'support@rapidchargehub.com';
+
+    const id = user?.GUID;
+    const messageId = this.generateMessageIdForNotification();
+
+    const parameters = {
+      userName: user?.name ?? 'RapidCharge User',
+      username: email,
+      role: user?.role ? [user.role] : [],
+      passwordResetLink: verificationPath,
+      supportEmail,
+    };
+
+    
+
+    try {
+      await this.transporter.sendMail({
+  from: `"RapidCharge Hub" <${this.configService.get<string>('SMTP_FROM')}>`,
+  to: email,
+  subject: 'Password Reset Request',
+
+  html: `
+    <div className="font-family: Arial, sans-serif;">
+      <h2>Reset Your Password</h2>
+
+      <p>Hello ${user?.name ?? 'User'},</p>
+
+      <p>We received a request to reset your password.</p>
+
+      <a href="${verificationPath}"
+         className="background: #007bff; color: white;
+         padding: 12px 20px; text-decoration: none;">
+         Reset Password
+      </a>
+
+      <p>This link will expire soon.</p>
+
+      <p>If you did not request this, please ignore this email.</p>
+    </div>
+  `,
+
+  headers: {
+    'X-Message-ID': messageId,
+  },
+});
+
+      this.logger.log(
+        `Forgot password email sent to ${email} (UserGUID: ${id}, MessageID: ${messageId})`,
+      );
+    } catch (error: any) {
+      this.logger.error(
+        `Failed to send forgot password email to ${email}: ${error?.message}`,
+        error?.stack,
+      );
+      throw error;
+    }
+  }
+  extractTokenFromHeader(bearerToken: string): string | undefined {
+    const [type, token] = bearerToken?.split(' ') ?? [];
+    return type === 'Bearer' ? token : undefined;
+  }
+
+   async tokenClaimsExtractForgotPassword(token: string): Promise<any> {
+    try {
+      const jwtService = new JwtService({
+        secret: this.configService.get<string>('AUTH_TEMP_TOKEN_SECRET'),
+      });
+      const tokenData = await jwtService.verifyAsync(token);
+      return tokenData;
+    } catch (error) {
+      return null;
+    }
+  }
+
+ 
+
 }

@@ -1,49 +1,62 @@
-import { Body, Controller, HttpCode, HttpStatus, Post, Req, UnauthorizedException } from '@nestjs/common';
-import type { Request } from 'express';
+import {
+  Body,
+  Controller,
+  HttpCode,
+  HttpStatus,
+  Post,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { ConfigService } from '@nestjs/config';
 import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.auth.dto';
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly jwtService: JwtService,
+    private readonly configService: ConfigService,
+  ) {}
 
-  private resolveUserId(
-    req: Request & { user?: { id?: number }; user_id?: number | { id?: number } },
-    requestUserId?: number,
-  ): number {
-    const maybeUserId =
-      req?.user?.id ??
-      (typeof req?.user_id === 'object' ? req.user_id?.id : req?.user_id) ??
-      requestUserId;
-
-    if (maybeUserId === undefined || maybeUserId === null || Number.isNaN(Number(maybeUserId))) {
-      throw new UnauthorizedException('User not authenticated.');
+  private extractUserIdFromMfaToken(mfaSessionToken: string): number {
+    if (!mfaSessionToken) {
+      throw new UnauthorizedException('MFA session token is required.');
     }
-
-    return Number(maybeUserId);
+    const secret =
+      this.configService.get<string>('AUTH_TOKEN_SECRET') ||
+      'ekyn17rr3100939yqnic93dy3ibbxpd23w0wm0cmoxlsy39d26xusd68r0j0ku9r43fngtt1wmtuj';
+    try {
+      const payload = this.jwtService.verify(mfaSessionToken, { secret });
+      if (!payload?.mfaPending || !payload?.sub) {
+        throw new UnauthorizedException('Invalid MFA session token.');
+      }
+      return Number(payload.sub);
+    } catch {
+      throw new UnauthorizedException('MFA session expired or invalid.');
+    }
   }
 
   @Post('login')
+  @HttpCode(HttpStatus.OK)
   async login(@Body() dto: LoginDto) {
     return this.authService.login(dto);
   }
 
   @Post('mfa/generate')
-  async generateMfa(
-    @Req() req: Request & { user?: { id?: number }; user_id?: number | { id?: number } },
-    @Body('userId') requestUserId?: number,
-  ) {
-    const userId = this.resolveUserId(req, requestUserId);
+  @HttpCode(HttpStatus.OK)
+  async generateMfa(@Body('mfaSessionToken') mfaSessionToken: string) {
+    const userId = this.extractUserIdFromMfaToken(mfaSessionToken);
     return this.authService.generateMfaSecret(userId);
   }
 
   @Post('mfa/enable')
+  @HttpCode(HttpStatus.OK)
   async enableMfa(
-    @Req() req: Request & { user?: { id?: number }; user_id?: number | { id?: number } },
+    @Body('mfaSessionToken') mfaSessionToken: string,
     @Body('code') code: string,
-    @Body('userId') requestUserId?: number,
   ) {
-    const userId = this.resolveUserId(req, requestUserId);
+    const userId = this.extractUserIdFromMfaToken(mfaSessionToken);
     return this.authService.verifyAndEnableMfa(userId, code);
   }
 
@@ -56,5 +69,3 @@ export class AuthController {
     return this.authService.loginWithMfa(mfaSessionToken, code);
   }
 }
-
-

@@ -5,12 +5,13 @@ import { randomUUID } from 'crypto';
 import { Repository } from 'typeorm';
 import { SignupDto, UserRole } from './dto/Signup.dto';
 import { User } from './entities/users.entity';
+import { UserRepository } from './repository/user.repository';
 
 @Injectable()
 export class UsersService {
   constructor(
     @InjectRepository(User)
-    private readonly userRepository: Repository<User>,
+    private readonly userRepository: UserRepository,
   ) {}
 
     async CreateUser(userData: SignupDto): Promise<any> {
@@ -66,4 +67,9 @@ export class UsersService {
     // 6. Return a success message, not the password or entity.
     return `User ${payload.name} with email ${payload.email} has been successfully registered.`;
     }
+      async checkUserExistence(email: string): Promise<User|null> {
+    const user = await this.userRepository.getUserByEmail(email);
+        return user;
+  }
+
 }

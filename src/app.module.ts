@@ -8,6 +8,7 @@ import { dataSourceOptions } from '../db/config/typeorm.config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { UtilsModule } from './common/util/util.module.js';
 import { UsersModule } from './apis/users/users.module';
+import { CacheModule } from '@nestjs/cache-manager';
 
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
 
@@ -18,6 +19,10 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     AuthModule,
     UtilsModule,
     UsersModule,
+    CacheModule.register({
+      isGlobal: true, // Makes CACHE_MANAGER available everywhere
+      ttl: 300,
+    }),
   ],
   controllers: [AppController],
   providers: [AppService],
