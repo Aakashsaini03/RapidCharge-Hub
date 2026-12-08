@@ -10,6 +10,7 @@ import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.auth.dto';
+import { ForgotPasswordDto, ResetPasswordDto, VerifyForgotPasswordDto } from './dto/forgetPassword.dto';
 
 @Controller('auth')
 export class AuthController {
@@ -67,5 +68,23 @@ export class AuthController {
     @Body('code') code: string,
   ) {
     return this.authService.loginWithMfa(mfaSessionToken, code);
+  }
+
+ @Post('forgot-password')
+  @HttpCode(HttpStatus.OK)
+  async forgotPassword(@Body() dto: ForgotPasswordDto) {
+    return this.authService.forgotPassword(dto);
+  }
+
+
+@Post('verify-reset-otp')
+  @HttpCode(HttpStatus.OK)
+  async verifyResetOtp(@Body() dto: VerifyForgotPasswordDto) {
+    return this.authService.verifyResetOtp(dto);
+  }
+  @Post('reset-password')
+  @HttpCode(HttpStatus.OK)
+  async resetPassword(@Body() dto: ResetPasswordDto) {
+    return this.authService.resetPassword(dto);
   }
 }

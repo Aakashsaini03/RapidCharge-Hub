@@ -6,13 +6,16 @@ import { TypeOrmModuleOptions } from '@nestjs/typeorm';
 config();
 const configService = new ConfigService();
 export const dataSourceOptions: DataSourceOptions = {
-type: 'mssql',
+  type: 'mssql',
   host: configService.get<string>('DB_HOST'),
   port: parseInt(configService.get<string>('DB_PORT') || '1433'),
   username: configService.get<string>('DB_USER'),
   password: configService.get<string>('DB_PASSWORD'),
   database: configService.get<string>('DB_NAME'),
-  entities: ['dist/**/*.entity.js'],
+  entities: [
+    'dist/src/**/*.entity.js',
+    'dist/src/**/*.entities.js',
+  ],
   migrations: ['dist/db/migrations/*.js'],
   synchronize: true,
   extra: {

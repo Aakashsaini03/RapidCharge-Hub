@@ -12,13 +12,15 @@ import { Repository } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
+import * as bcrypt from 'bcrypt';
 import { authenticator } from 'otplib';
 import * as QRCode from 'qrcode';
 import Redis from 'ioredis';
 
 import { User } from '../users/entities/users.entity';
 import { LoginDto } from './dto/login.auth.dto';
-import { ForgotPasswordDto } from './dto/forgetPassword.dto';
+import { ForgotPasswordDto, VerifyForgotPasswordDto ,ResetPasswordDto} from './dto/forgetPassword.dto';
 import { UtilsService } from 'src/common/util/util.service';
 import { UsersService } from '../users/users.service';
 import {
@@ -44,7 +46,7 @@ export class AuthService {
     private readonly utilsService: UtilsService,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
-    @Inject(CACHE_MANAGER) private cacheManager: Redis,
+    @Inject(CACHE_MANAGER) private cacheManager: Cache,
     private readonly userService: UsersService,
   ) {
     // Allows +/- 1 time-step (~90-second total validity window)
@@ -312,110 +314,174 @@ export class AuthService {
     };
   }
 
-  // -------------------------------------------------------------
-  // 6. FORGOT PASSWORD & TOKEN VERIFICATION
-  // -------------------------------------------------------------
-  async ForgotPassword(UserData: ForgotPasswordDto) {
-    try {
-      const { email } = UserData;
-      const user = await this.userRepository.findOne({ where: { email } });
+  // =============================================================
+  // STEP 1: SEND 6-DIGIT OTP TO REGISTERED EMAIL
+  // =============================================================
+  async forgotPassword(dto: ForgotPasswordDto) {
+    const email = dto.email.trim().toLowerCase();
+    const user = await this.userRepository.findOne({ where: { email } });
 
-      if (!user || user.isBlacklisted || user.status === UserStatus.SUSPENDED) {
-        return {
-          statusCode: HttpStatus.OK,
-          message: 'SUCCESS',
-          data: null,
-          status: HttpStatus.OK,
-        };
-      }
-
-      const jwtClaims = {
-        id: user.GUID,
-        email: user.email,
-      };
-
-      const tokenResult = await this.utilsService.createForgotPasswordToken(jwtClaims);
-      if (!tokenResult) {
-        return {
-          statusCode: HttpStatus.OK,
-          message: SUCCESS,
-          data: null,
-          status: HttpStatus.OK,
-        };
-      }
-
-      const { encryptedToken } = tokenResult;
-
-      const settings = await this.utilsService.getApplicationSettingValue([
-        ApplicationSettingsEnum.PortalUrl,
-      ]);
-      const baseURl =
-        settings[ApplicationSettingsEnum.PortalUrl] ||
-        this.configService.get<string>('PORTAL_URL') ||
-        'http://localhost:3000';
-
-      const verificationPath = this.utilsService.createResetPasswordLink(
-        baseURl,
-        encryptedToken,
-      );
-      await this.utilsService.sendForgotPasswordMail(email, verificationPath);
-
+    // Prevent user enumeration: return 200 OK even if user does not exist
+    if (!user) {
+      this.logger.log(`Forgot password requested for non-existent email: ${email}`);
       return {
         statusCode: HttpStatus.OK,
-        message: 'MAIL_SENT_SUCCESSFULLY',
-        data: encryptedToken,
-        status: HttpStatus.OK,
+        message: 'If this email is registered, a 6-digit verification code has been sent.',
       };
-    } catch (error: any) {
-      this.logger.error(`Error in ForgotPassword: ${error.message}`);
-      throw new BadRequestException('An error occurred while processing your request.');
     }
+
+    if (user.status === UserStatus.SUSPENDED || user.isBlacklisted) {
+      throw new ForbiddenException('Your account is restricted. Contact support.');
+    }
+
+    const otp = this.utilsService.generateSixDigitOtp();
+    const expiryMinutes = Number(this.configService.get<string>('FORGET_PASSWORD_TOKEN_EXPIRE_IN_MIN')) || 10;
+const ttl = expiryMinutes * 60 * 1000; 
+
+// Store OTP and attempt counter in Redis/Cache (TTL in ms for cache-manager v5)
+const otpCacheKey = `forgot_otp:${email}`;
+await this.cacheManager.set(
+  otpCacheKey,
+  JSON.stringify({ otp, attempts: 0, userId: user.id, guid: user.GUID }),
+  ttl,
+);
+
+    await this.utilsService.sendForgotPasswordMail(
+      user.email, user.name, otp, expiryMinutes
+    );
+
+    return {
+      statusCode: HttpStatus.OK,
+      message: 'A 6-digit verification code has been sent to your registered email.',
+    };
   }
 
-  async verifyForgotPasswordToken(bearerToken: string) {
-    try {
-      const token = await this.utilsService.extractTokenFromHeader(bearerToken);
-      const tokenClaims = await this.utilsService.tokenClaimsExtractForgotPassword(
-        token ?? '',
-      );
-      if (!tokenClaims || !tokenClaims.email) {
-        return {
-          status: HttpStatus.UNAUTHORIZED,
-          message: INVALID_TOKEN,
-          data: null,
-          statusCode: HttpStatus.UNAUTHORIZED,
-        };
-      }
+  async verifyResetOtp(dto: VerifyForgotPasswordDto) {
+    const email = dto.email.trim().toLowerCase();
+    const otpCacheKey = `forgot_otp:${email}`;
+    const rawCached = await this.cacheManager.get<string>(otpCacheKey);
 
-      const User = await this.userService.checkUserExistence(tokenClaims.email);
-      if (!User) {
-        return {
-          status: HttpStatus.UNAUTHORIZED,
-          message: INCORRECT_EMAIL_OR_PASSWORD,
-          data: null,
-          statusCode: HttpStatus.UNAUTHORIZED,
-        };
-      }
-
-      const storedToken = await this.cacheManager.get(`users:${User.GUID}:forgotToken`);
-      if (storedToken !== token) {
-        return {
-          status: HttpStatus.BAD_REQUEST,
-          statusCode: HttpStatus.BAD_REQUEST,
-          message: ERROR_FORGOT_PASS_TOKEN_ALREADY_USED,
-          data: null,
-        };
-      }
-
-      return {
-        statusCode: HttpStatus.OK,
-        message: 'TOKEN_VALID',
-        data: tokenClaims,
-        status: HttpStatus.OK,
-      };
-    } catch (error: any) {
-      this.logger.error(`Error in verifyForgotPasswordToken: ${error.message}`);
-      throw new BadRequestException('An error occurred while processing your request.');
+    if (!rawCached) {
+      throw new BadRequestException('Verification code has expired or was not requested.');
     }
+
+    const cached = typeof rawCached === 'string' ? JSON.parse(rawCached) : rawCached;
+
+    // Limit OTP brute-force guesses to 5 attempts
+    if (cached.attempts >= 5) {
+      await this.cacheManager.del(otpCacheKey);
+      throw new ForbiddenException('Too many invalid attempts. Please request a new code.');
+    }
+
+    if (cached.otp !== dto.otp.trim()) {
+      cached.attempts += 1;
+      await this.cacheManager.set(otpCacheKey, JSON.stringify(cached), 10 * 60 * 1000);
+      throw new BadRequestException('Invalid 6-digit verification code.');
+    }
+
+    // OTP is valid -> delete OTP key immediately so it cannot be reused
+    await this.cacheManager.del(otpCacheKey);
+
+    const secret =
+      this.configService.get<string>('VERIFY_OTP_TOKEN_SECRET') ||
+      this.configService.get<string>('AUTH_TOKEN_SECRET');
+
+    const resetSessionToken = this.jwtService.sign(
+      {
+        sub: cached.userId,
+        guid: cached.guid,
+        email,
+        purpose: 'RESET_PASSWORD_VERIFIED',
+      },
+      {
+        secret,
+        expiresIn: '10m',
+      },
+    );
+
+    // Store token reference in Redis to enforce single-use password update
+    await this.cacheManager.set(
+      `reset_session:${cached.guid}`,
+      resetSessionToken,
+      10 * 60 * 1000,
+    );
+
+    return {
+      statusCode: HttpStatus.OK,
+      message: 'Code verified. You can now set your new password.',
+      data: {
+        resetSessionToken,
+      },
+    };
+  }
+
+
+  // =============================================================
+  // STEP 3: SET NEW PASSWORD
+  // =============================================================
+  async resetPassword(dto: ResetPasswordDto) {
+    const cleanedToken = dto.resetSessionToken
+      ?.trim()
+      .replace(/^Bearer\s+/i, '')
+      .replace(/^["']|["']$/g, '')
+      .trim();
+
+    if (!cleanedToken || cleanedToken.split('.').length !== 3) {
+      throw new UnauthorizedException('Reset session token is missing or malformed.');
+    } 
+    const secret =
+      this.configService.get<string>('VERIFY_OTP_TOKEN_SECRET'); 
+    let payload: any;
+    try {
+      payload = this.jwtService.verify(cleanedToken, { secret });
+      
+    } catch (err: any) {
+      this.logger.warn(`Reset JWT verification failed: ${err?.name} - ${err?.message}`);
+      throw new UnauthorizedException('Reset session expired or invalid. Please start over.');
+    }
+
+    if (payload.purpose !== 'RESET_PASSWORD_VERIFIED') {
+      throw new UnauthorizedException('Invalid reset session token.');
+    }
+
+    const sessionKey = `reset_session:${payload.guid}`;
+    const storedToken = await this.cacheManager.get<string>(sessionKey);
+
+    if (!storedToken || storedToken !== dto.resetSessionToken) {
+      throw new UnauthorizedException('This reset session has already been used or expired.');
+    }
+
+    const user = await this.userRepository
+      .createQueryBuilder('user')
+      .addSelect('user.password')
+      .where('user.id = :id', { id: payload.sub })
+      .getOne();
+
+    if (!user) {
+      throw new UnauthorizedException('User not found.');
+    }
+
+    if (user.password) {
+      const isSamePassword = await bcrypt.compare(dto.newPassword, user.password);
+      if (isSamePassword) {
+        throw new BadRequestException('New password must be different from your old password.');
+      }
+    }
+
+    const hashedPassword = await bcrypt.hash(dto.newPassword, 10);
+
+    await this.userRepository.update(user.id, {
+      password: hashedPassword,
+      updatedAt: new Date(),
+    });
+
+    // Clear reset session and any login lockout attempts
+    await this.cacheManager.del(sessionKey);
+    await this.utilsService.resetAttempts(user.email, 'login');
+
+    return {
+      statusCode: HttpStatus.OK,
+      message: 'Password updated successfully. Please log in with your new password.',
+    };
   }
 }

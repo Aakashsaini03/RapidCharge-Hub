@@ -20,8 +20,10 @@ async function bootstrap() {
     origin: 'http://localhost:5173',
   });
 
-  const port = Number(process.env.PORT) || 3001;
+  const port = Number(process.env.PORT) || 3000;
+ 
   await app.listen(port);
+   console.log(`Starting RapidCharge Hub API on port ${port}`);
 }
 
 void bootstrap();

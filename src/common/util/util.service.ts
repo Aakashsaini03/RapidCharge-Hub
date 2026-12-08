@@ -5,7 +5,7 @@ import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Cache } from 'cache-manager';
 import { AttemptFailureResult } from './util.interface';
 import { JwtService } from '@nestjs/jwt';
-import { randomUUID } from 'crypto';
+import { randomInt, randomUUID } from 'crypto';
 import { resolve } from 'path';
 import { readFileSync } from 'fs';
 import * as nodemailer from 'nodemailer';
@@ -53,6 +53,10 @@ private transporter: nodemailer.Transporter;
     return await bcrypt.compare(password, hash);
   }
 
+  generateSixDigitOtp(): string {
+  return randomInt(100000, 1000000).toString();
+}
+
   async recordFailedAttempt(
     identifier: string,
     purpose: string,
@@ -79,7 +83,7 @@ private transporter: nodemailer.Transporter;
     const jwtServiceClient = new JwtService({ secret: this.configService.get<string>('AUTH_TEMP_TOKEN_SECRET'),});
     const expiry = this.configService.get<string>('AUTH_TEMP_TOKEN_EXPIRY');
     const jwtToken =  await jwtServiceClient.signAsync(payload,{
-     expiresIn: expiry as any,
+     expiresIn: 10*60, // 10 minutes in seconds
       
     });
     // console.log('JWT token created successfully:', jwtToken); // Debug log
@@ -107,10 +111,6 @@ const encryptedToken = await this.encryptData(dataToEncrypt, encryptionKey);
     console.log('Encrypted token created successfully:', encryptedToken); 
     // console.log('JWT token created successfully:', jwtToken); // Debug log
     return { encryptedToken, jwtToken };
-
-    
-
-
   
    }
    catch(error){
@@ -118,6 +118,9 @@ const encryptedToken = await this.encryptData(dataToEncrypt, encryptionKey);
     return null;
    }
 }
+
+
+
 async encryptData(data: object | string, key: string): Promise<string> {
   try {
     const plainText = typeof data === 'string' ? data : JSON.stringify(data);
@@ -161,9 +164,12 @@ async encryptData(data: object | string, key: string): Promise<string> {
   generateMessageIdForNotification(): string {
     return randomUUID();
   }
+
 async sendForgotPasswordMail(
     email: string,
-    verificationPath: string,
+  userName: string,
+  otp: string,
+  expiryMinutes = 10,
   ): Promise<void> {
     const user = await this.userRepository.findOne({ where: { email } });
     const supportEmail =
@@ -178,8 +184,8 @@ async sendForgotPasswordMail(
       userName: user?.name ?? 'RapidCharge User',
       username: email,
       role: user?.role ? [user.role] : [],
-      passwordResetLink: verificationPath,
       supportEmail,
+      otp
     };
 
     
@@ -188,28 +194,23 @@ async sendForgotPasswordMail(
       await this.transporter.sendMail({
   from: `"RapidCharge Hub" <${this.configService.get<string>('SMTP_FROM')}>`,
   to: email,
-  subject: 'Password Reset Request',
+  subject: `RapidCharge Hub- Your Password Reset Code (${otp})`,
 
   html: `
-    <div className="font-family: Arial, sans-serif;">
-      <h2>Reset Your Password</h2>
-
-      <p>Hello ${user?.name ?? 'User'},</p>
-
-      <p>We received a request to reset your password.</p>
-
-      <a href="${verificationPath}"
-         className="background: #007bff; color: white;
-         padding: 12px 20px; text-decoration: none;">
-         Reset Password
-      </a>
-
-      <p>This link will expire soon.</p>
-
-      <p>If you did not request this, please ignore this email.</p>
+    <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #1e293b; max-width: 480px; margin: auto;">
+      <h2 style="color: #0f172a;">Password Reset Code - RapidCharge Hub</h2>
+      <p>Hello <strong>${userName || 'User'}</strong>,</p>
+      <p>Use the following 6-digit verification code to reset your password:</p>
+      <div style="margin: 20px 0; padding: 14px; background-color: #f1f5f9; border-radius: 8px; text-align: center; font-size: 28px; font-weight: 700; letter-spacing: 8px; color: #059669;">
+        ${otp}
+      </div>
+      <p>This code is valid for <strong>${expiryMinutes} minutes</strong>. Do not share it with anyone.</p>
+      <p style="font-size: 12px; color: #64748b;">
+        If you did not request a password reset, please ignore this email or contact 
+        <a href="mailto:${supportEmail}">${supportEmail}</a>.
+      </p>
     </div>
   `,
-
   headers: {
     'X-Message-ID': messageId,
   },
